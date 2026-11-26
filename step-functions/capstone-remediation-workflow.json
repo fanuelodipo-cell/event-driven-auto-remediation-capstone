@@ -1,0 +1,101 @@
+{
+  "Comment": "Event-driven SSH security group remediation workflow",
+  "StartAt": "EvaluateSecurityGroup",
+  "States": {
+    "EvaluateSecurityGroup": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:eu-west-2:325657596892:function:capstone-security-evaluator",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "SecurityGroupId.$": "$.Payload.SecurityGroupId",
+        "RuleName.$": "$.Payload.RuleName",
+        "ComplianceType.$": "$.Payload.ComplianceType"
+      },
+      "ResultPath": "$.Evaluation",
+      "Next": "StartRemediation"
+    },
+    "StartRemediation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:startAutomationExecution",
+      "Parameters": {
+        "DocumentName": "capstone-remediate-open-ssh",
+        "Parameters": {
+          "AutomationAssumeRole": [
+            "arn:aws:iam::325657596892:role/capstone-ssm-remediation-role"
+          ],
+          "SecurityGroupId.$": "States.Array($.Evaluation.SecurityGroupId)"
+        }
+      },
+      "ResultSelector": {
+        "AutomationExecutionId.$": "$.AutomationExecutionId"
+      },
+      "ResultPath": "$.Remediation",
+      "Next": "WaitForRemediation"
+    },
+    "WaitForRemediation": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "CheckRemediation"
+    },
+    "CheckRemediation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getAutomationExecution",
+      "Parameters": {
+        "AutomationExecutionId.$": "$.Remediation.AutomationExecutionId"
+      },
+      "ResultSelector": {
+        "Status.$": "$.AutomationExecution.AutomationExecutionStatus"
+      },
+      "ResultPath": "$.RemediationStatus",
+      "Next": "RemediationComplete"
+    },
+    "RemediationComplete": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.RemediationStatus.Status",
+          "StringEquals": "Success",
+          "Next": "Success"
+        },
+        {
+          "Variable": "$.RemediationStatus.Status",
+          "StringEquals": "Failed",
+          "Next": "Failure"
+        },
+        {
+          "Variable": "$.RemediationStatus.Status",
+          "StringEquals": "TimedOut",
+          "Next": "Failure"
+        },
+        {
+          "Variable": "$.RemediationStatus.Status",
+          "StringEquals": "Cancelled",
+          "Next": "Failure"
+        }
+      ],
+      "Default": "WaitForRemediation"
+    },
+    "Success": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:eu-west-2:325657596892:capstone-remediation-notifications",
+        "Subject": "Security group remediation completed",
+        "Message.$": "States.Format('Remediation completed for security group {}. Config rule: {}. Compliance: {}.', $.Evaluation.SecurityGroupId, $.Evaluation.RuleName, $.Evaluation.ComplianceType)"
+      },
+      "ResultPath": "$.Notification",
+      "Next": "WorkflowComplete"
+    },
+    "Failure": {
+      "Type": "Fail",
+      "Error": "RemediationFailed",
+      "Cause": "SSM Automation did not complete successfully."
+    },
+    "WorkflowComplete": {
+      "Type": "Succeed"
+    }
+  }
+}
